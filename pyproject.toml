@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "omoidasu"
+dynamic = ["version"]
+description = "Local recall for Claude Code conversation logs and memory notes (SQLite FTS5, no API, no network)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "kageyama-ai" }]
+keywords = ["claude-code", "claude", "memory", "recall", "sqlite", "fts5", "cli"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Utilities",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/kageyama-ai/omoidasu"
+Changelog = "https://github.com/kageyama-ai/omoidasu/blob/main/CHANGELOG.md"
+
+[project.scripts]
+omoidasu = "omoidasu:main"
+
+[tool.setuptools]
+py-modules = ["omoidasu"]
+
+[tool.setuptools.dynamic]
+version = { attr = "omoidasu.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

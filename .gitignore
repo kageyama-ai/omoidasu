@@ -26,3 +26,9 @@ venv/
 Thumbs.db
 *.swp
 *~
+
+# packaging / tests
+build/
+dist/
+*.egg-info/
+.pytest_cache/
