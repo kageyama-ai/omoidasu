@@ -1,6 +1,9 @@
 {
   "name": "kageyama-ai",
-  "owner": { "name": "kageyama-ai" },
+  "description": "Tools by kageyama-ai for Claude Code. Currently: omoidasu, local keyword recall over your own session logs.",
+  "owner": {
+    "name": "kageyama-ai"
+  },
   "plugins": [
     {
       "name": "omoidasu",
