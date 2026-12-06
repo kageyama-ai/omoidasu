@@ -5,6 +5,21 @@
 Claude Code の会話記録と記憶のメモから、語で「その時の場面」を数秒で思い出す道具。
 AI も API も使わない。手元の SQLite だけで動くので、使用枠(トークン)を食わない。
 
+- **枠 0**: AI を呼ばない。何回引いても使用枠(トークン)は減らない。
+- **外に出ない**: 通信しない。会話の中身は手元の SQLite から動かない。利用統計も送らない。
+- **1行で入る**: `pipx install` だけ。サインインも、常駐も、フックも、設定も無い。
+- **過去も全部**: 入れた日から、手元に残っている会話記録の全部が引ける。入れた後の分だけ、ではない。
+
+| | AI にメモを取らせる型の記憶の道具 | omoidasu |
+|---|---|---|
+| 使用枠 | メモを取る AI の分だけ食う | 0 |
+| 会話の中身 | メモ係の AI へ渡る | 手元から出ない |
+| 入れる手間 | 常駐・フック・設定 | 1行 |
+| 引ける範囲 | 入れた後の会話 | 手元に残っている会話の全部 |
+| 要点のまとめ | 作ってくれる | **作らない**(生の発言を語で引く) |
+
+まとめが欲しい人には向かない。「あの時なんて言ったっけ」を、タダで・すぐ・手元だけで引きたい人の道具。
+
 ![omoidasu demo: recalling a decision and a past fix from Claude Code logs](demo.gif)
 
 <sub>The demo runs the real tool on a small set of made-up logs.(絵は作り物の会話記録で、本物の道具を回したもの)</sub>
@@ -145,6 +160,21 @@ MIT。[LICENSE](LICENSE) を見てください。作者:kageyama-ai
 
 Recall the *scene* from your Claude Code history in seconds, by keyword.
 No AI, no API, no network — just local SQLite, so it never touches your token quota.
+
+- **Zero tokens**: it never calls an AI. Search as often as you like; your quota does not move.
+- **Nothing leaves your machine**: no network calls, no telemetry. Your conversations stay in a local SQLite file.
+- **One line to install**: `pipx install`, and that's it. No sign-in, no daemon, no hooks, no config.
+- **Your whole past, from day one**: everything still in your local logs is searchable the day you install it, not only what happens afterwards.
+
+| | AI-summarizer style memory tools | omoidasu |
+|---|---|---|
+| Token cost | Pays for the AI that takes notes | 0 |
+| Your conversation text | Goes to the note-taking AI | Never leaves your machine |
+| Setup | Daemon, hooks, config | One line |
+| What you can recall | Sessions after install | Everything still in your local logs |
+| Summaries | Written for you | **None** (you search the raw utterances by keyword) |
+
+If you want summaries, this is not your tool. It is for "what exactly did we say back then?", answered for free, fast, and locally.
 
 ## What it does
 
