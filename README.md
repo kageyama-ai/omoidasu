@@ -33,7 +33,7 @@ AI に要約させると枠を食い、遅い。そこで、枠を使わずに 1
 - SQLite 3.34 以上(FTS5 の trigram を使う)。python.org の Python なら入っている。足りない時は分かる言葉で止まる。
 
 ```
-git clone <リポの URL>
+git clone https://github.com/kageyama-ai/omoidasu.git
 cd omoidasu
 python omoidasu.py --build      # 初回だけ。会話記録が多いと数分〜数十分かかる
 python omoidasu.py 約束          # 引く
@@ -165,7 +165,7 @@ This tool brings back "what was said and done back then" in under 10 seconds wit
 - SQLite 3.34+ (for the FTS5 trigram tokenizer). The python.org builds have it. If yours does not, it stops with a clear message.
 
 ```
-git clone <repository URL>
+git clone https://github.com/kageyama-ai/omoidasu.git
 cd omoidasu
 python omoidasu.py --build      # first time only; minutes to tens of minutes for large histories
 python omoidasu.py promise      # recall
