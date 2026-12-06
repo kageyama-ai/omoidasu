@@ -84,6 +84,12 @@ python omoidasu.py --prune                  # 消した会話記録の発言を�
 
 圧縮の後でも、Claude が自分で過去の会話を引いてから動くようになる。スキルの見本:[examples/claude-code](examples/claude-code/skills/omoidasu/SKILL.md)(`~/.claude/skills/omoidasu/` に置くと `/omoidasu <語>` で呼べる)。
 
+Claude Code のプラグインとしても入る(スキルだけが入る。`omoidasu` 本体は上の pipx の1行で入れておく):
+
+```
+/plugin install omoidasu --marketplace kageyama-ai/omoidasu
+```
+
 **先に知っておく事**:既定では、`~/.claude/projects` の**全部のプロジェクト**の会話を1つの索引に入れる。Claude Code に回させると、当たった発言とその前後(別のプロジェクトの物も)が Claude に渡る(=モデルへ送られる)。仕事ごとに分けたい時は、`--db` と `--projects` を両方分ける:
 
 ```
@@ -231,6 +237,12 @@ Add one line to your project's `CLAUDE.md`:
 ```
 
 Even after compaction, Claude will look up the past conversation before acting. Skill example: [examples/claude-code](examples/claude-code/skills/omoidasu/SKILL.md) (put it in `~/.claude/skills/omoidasu/`, then call `/omoidasu <words>`).
+
+It also installs as a Claude Code plugin (this adds the skill only; install the `omoidasu` command itself with the pipx line above):
+
+```
+/plugin install omoidasu --marketplace kageyama-ai/omoidasu
+```
 
 **Know this first**: by default **all projects** under `~/.claude/projects` go into one index. When Claude Code runs the tool, the matching utterances and their neighbors — from other projects too — are passed to Claude (i.e. sent to the model). To keep work separate, separate both `--db` and `--projects`:
 

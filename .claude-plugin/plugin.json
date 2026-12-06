@@ -1,0 +1,10 @@
+{
+  "name": "omoidasu",
+  "version": "0.2.0",
+  "description": "Recall past decisions and fixes from your own Claude Code logs by keyword. Local SQLite, zero tokens. Needs the omoidasu command (pipx install git+https://github.com/kageyama-ai/omoidasu).",
+  "author": { "name": "kageyama-ai", "url": "https://github.com/kageyama-ai" },
+  "homepage": "https://github.com/kageyama-ai/omoidasu",
+  "repository": "https://github.com/kageyama-ai/omoidasu",
+  "license": "MIT",
+  "keywords": ["memory", "recall", "compaction", "search", "sqlite"]
+}

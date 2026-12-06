@@ -1,0 +1,11 @@
+{
+  "name": "kageyama-ai",
+  "owner": { "name": "kageyama-ai" },
+  "plugins": [
+    {
+      "name": "omoidasu",
+      "source": "./",
+      "description": "Recall past decisions and fixes from your own Claude Code logs by keyword. Local SQLite, zero tokens."
+    }
+  ]
+}
