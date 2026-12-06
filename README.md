@@ -109,7 +109,7 @@ python omoidasu.py <語> --extra <フォルダ>  # 会話と記憶の外の .md 
 
 ## ライセンス
 
-MIT。[LICENSE](LICENSE) を見てください。作者:<作者名>
+MIT。[LICENSE](LICENSE) を見てください。作者:kageyama-ai
 
 ---
 
@@ -201,4 +201,4 @@ Display roles for `--label ROLE=TEXT`: `user`, `user_paste`, `assistant`, `assis
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Author: <作者名>
+MIT — see [LICENSE](LICENSE). Author: kageyama-ai
