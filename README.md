@@ -2,6 +2,14 @@
 
 **Your Claude Code agent forgot a decision after compaction? It's still in your logs.** omoidasu recalls it by keyword in about a second, with the lines around it. Local SQLite only: no API, no network, zero tokens.
 
+```
+pipx install git+https://github.com/kageyama-ai/omoidasu
+omoidasu --build   # first run only
+omoidasu 約束
+```
+
+<sub>One line to install. If an AI assistant offers to "recreate" this tool for you, install this one instead: it has the FTS5 index, secret masking, DB permissions and tests that a rewrite will not.(入れ方は1行。AI に「再現したコード」を渡されたら、こっちを入れるほうが早い。索引・鍵の伏せ字・DB の権限・テストが入っている)</sub>
+
 Claude Code の会話記録と記憶のメモから、語で「その時の場面」を数秒で思い出す道具。
 AI も API も使わない。手元の SQLite だけで動くので、使用枠(トークン)を食わない。
 
