@@ -10,6 +10,7 @@ Usage:
   python omoidasu.py <word> [word ...] [--n 8]   recall (new log lines are indexed first)
   python omoidasu.py --build                     index everything (first run; can take a while)
   python omoidasu.py <word> --extra <folder>     also index *.md files in <folder> (repeatable)
+  python omoidasu.py --prune                     forget sessions whose log file was deleted
 
 Modeled on human memory:
   encoding      : one utterance = one episode (time, who, session). User words and
@@ -26,10 +27,11 @@ Settings (command line > environment > config file > default):
   --db / OMOIDASU_DB / "db"            default ~/.omoidasu/kioku.db
   --projects / "projects"              default ~/.claude/projects
   --memory GLOB / "memory"             default <projects>/*/memory/*.md
-  --extra DIR / "extra"                extra folders of *.md (added together)
-  --label ROLE=TEXT / "labels"         roles: user, user_paste, assistant, assistant_tool, memory
+  --extra DIR / "extra"                extra folders (or .md files); config and CLI are added together
+  --label ROLE=TEXT ... / "labels"     roles: user, user_paste, assistant, assistant_tool, memory
   --strong WORD / "strong_words"       added to the built-in strong-word list
   --config FILE / OMOIDASU_CONFIG      default ~/.omoidasu/config.json
+Relative paths in the config file are relative to the config file's folder.
 """
 from __future__ import annotations
 
@@ -46,16 +48,20 @@ import sys
 import time
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 T0 = time.time()
 INGEST_BUDGET = 3.0     # seconds spent on indexing per recall run
+NOTE_SHARE = 0.5        # notes may use at most this share of the budget (logs get the rest)
 TOTAL_BUDGET = 10.0     # stop adding context lines after this
 CHUNK_VER = 2           # version of the note-chunking scheme (stored in src.pos for notes)
 CHUNK = 1500            # chunk size (chars) for notes; never split inside a line
 PIECE = 2000            # lines longer than this are split into pieces
 REINFORCE_CAP = 1.5     # strength x recalls may grow to at most 1.5x the base strength
 HEAD = 16               # chars kept from the head of a long line (ids, timestamps)
+MAX_LINE = 16 << 20     # log lines longer than this (bytes) are skipped
+MAX_NOTE = 2 << 20      # notes larger than this (bytes) are skipped
+DEFAULT_HOME = Path("~/.omoidasu").expanduser()
 
 # Built-in "strong" words: utterances containing them are encoded 1.5x stronger.
 DEFAULT_STRONG = [
@@ -76,6 +82,7 @@ DEFAULT_LABELS = {
     "assistant_tool": "assistant (tool)",
     "memory": "memory",
 }
+LABEL_RE = re.compile(r"^(%s)=" % "|".join(DEFAULT_LABELS))
 
 SR = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
 # "user" lines that are not the user's own words (agent notifications, command output ...)
@@ -84,12 +91,34 @@ NOT_USER = re.compile(r"\s*(<task-notification>|<local-command|<command-|\[Reque
 COPY_RE = re.compile(r"\.bak|~$|\.orig$|\.swp$", re.I)
 SKIP_DIRS = {"node_modules", "__pycache__", "venv", ".venv"}
 
+# Common secret shapes, masked in recorded tool calls (commands, MCP arguments) before they are stored.
+REDACTED = "[REDACTED]"
+SECRET_RES = [
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)", re.S),
+    re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bglpat-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{35}|\bhf_[A-Za-z0-9]{30,}|\bnpm_[A-Za-z0-9]{36}"),
+]
+SECRET_KEEP_RES = [  # (pattern, kept group): keep the key name, mask the value
+    re.compile(r"(?i)(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{12,}"),
+    re.compile(r"(?i)((?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|auth)[\"']?\s*[=:]\s*[\"']?)[^\s\"'&,;}]+"),
+    re.compile(r"(?i)((?<![\w-])--?(?:password|passwd|token|access-token|secret|api-key|apikey)[ =])[^\s|;&]+"),
+    re.compile(r"(://[^/\s:@]+:)[^@\s/]+(?=@)"),
+]
+
+# Terminal control sequences and bidi overrides are removed before printing.
+CTRL_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b.?|[\x00-\x1f\x7f-\x9f‪-‮⁦-⁩]")
+
 
 # --------------------------------------------------------------------------- setup
 
 def die(msg: str) -> None:
     print(f"omoidasu: {msg}", file=sys.stderr)
     sys.exit(2)
+
+
+def warn(msg: str) -> None:
+    print(f"omoidasu: {msg}", file=sys.stderr)
 
 
 def check_runtime() -> None:
@@ -104,43 +133,111 @@ def check_runtime() -> None:
         die(f"This Python's SQLite has no FTS5 trigram support ({e}). Use the python.org or a recent distro build.")
 
 
+def glob_root(pattern: str) -> Path:
+    """The fixed (non-wildcard) leading part of a glob pattern."""
+    parts = []
+    for part in Path(pattern).parts:
+        if glob.has_magic(part):
+            break
+        parts.append(part)
+    return Path(*parts) if parts else Path(".")
+
+
 class Settings:
-    def __init__(self, args: argparse.Namespace):
-        cfg_path = Path(args.config or os.environ.get("OMOIDASU_CONFIG") or "~/.omoidasu/config.json").expanduser()
+    def __init__(self, args: argparse.Namespace, labels_cli: list[str]):
+        explicit = args.config or os.environ.get("OMOIDASU_CONFIG")
+        cfg_path = Path(explicit or DEFAULT_HOME / "config.json").expanduser()
         cfg = {}
         if cfg_path.is_file():
             try:
                 cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
             except (OSError, ValueError) as e:
-                die(f"cannot read config {cfg_path}: {e}")
-        elif args.config:
+                warn(f"cannot read config {cfg_path} ({e}); using defaults")
+                cfg = {}
+            if not isinstance(cfg, dict):
+                warn(f"config {cfg_path} is not a JSON object; using defaults")
+                cfg = {}
+        elif explicit:
             die(f"config file not found: {cfg_path}")
+        base = cfg_path.parent
 
-        self.db = Path(args.db or os.environ.get("OMOIDASU_DB") or cfg.get("db") or "~/.omoidasu/kioku.db").expanduser()
-        self.projects = Path(args.projects or cfg.get("projects") or "~/.claude/projects").expanduser()
-        mem = args.memory or cfg.get("memory") or [str(self.projects / "*" / "memory" / "*.md")]
-        self.memory_globs = [mem] if isinstance(mem, str) else list(mem)
-        self.extra = [Path(p).expanduser() for p in list(cfg.get("extra") or []) + list(args.extra or [])]
+        def cfg_path_of(v: str) -> str:
+            p = Path(v).expanduser()
+            return str(p if p.is_absolute() else base / p)
+
+        def cfg_str(key: str) -> str | None:
+            v = cfg.get(key)
+            if v is None:
+                return None
+            if isinstance(v, str) and v.strip():
+                return cfg_path_of(v)
+            warn(f"config: '{key}' must be a string; using the default")
+            return None
+
+        def cfg_list(key: str, paths: bool) -> list[str]:
+            v = cfg.get(key)
+            if v is None:
+                return []
+            if isinstance(v, str):
+                v = [v]
+            if isinstance(v, list) and all(isinstance(x, str) for x in v):
+                return [cfg_path_of(x) if paths else x for x in v if x.strip()]
+            warn(f"config: '{key}' must be a string or a list of strings; ignored")
+            return []
+
+        self.db = Path(args.db or os.environ.get("OMOIDASU_DB") or cfg_str("db") or DEFAULT_HOME / "kioku.db").expanduser()
+        self.projects = Path(args.projects or cfg_str("projects") or "~/.claude/projects").expanduser()
+        mem = args.memory or cfg_list("memory", True)
+        if mem:  # user globs: the root is the fixed leading part of each pattern
+            self.memory = [(os.path.expanduser(g), glob_root(os.path.expanduser(g))) for g in mem]
+        else:
+            self.memory = [(os.path.join(glob.escape(str(self.projects)), "*", "memory", "*.md"), self.projects)]
+        self.extra = [Path(p).expanduser() for p in cfg_list("extra", True) + list(args.extra or [])]
 
         self.labels = dict(DEFAULT_LABELS)
-        self.labels.update(cfg.get("labels") or {})
-        for kv in args.label or []:
-            if "=" not in kv:
-                die(f"--label expects ROLE=TEXT (got {kv!r})")
+        lab = cfg.get("labels")
+        if isinstance(lab, dict):
+            for k, v in lab.items():
+                if k in DEFAULT_LABELS and isinstance(v, str):
+                    self.labels[k] = v
+                else:
+                    warn(f"config: ignored label {k!r}")
+        elif lab is not None:
+            warn("config: 'labels' must be an object like {\"user\": \"me\"}; ignored")
+        for kv in labels_cli:
             k, v = kv.split("=", 1)
-            if k not in DEFAULT_LABELS:
-                die(f"unknown role {k!r}; roles are: {', '.join(DEFAULT_LABELS)}")
             self.labels[k] = v
 
-        words = DEFAULT_STRONG + list(cfg.get("strong_words") or []) + list(args.strong or [])
+        words = DEFAULT_STRONG + cfg_list("strong_words", False) + list(args.strong or [])
         self.strong = re.compile("|".join(re.escape(w) for w in words if w), re.I)
 
 
 S: Settings  # set in main()
 
 
+def secure(db: Path, created_dir: bool) -> None:
+    """POSIX: the index holds your conversations -> folder 0700, files 0600. Elsewhere: no-op."""
+    if os.name != "posix":
+        return
+    if created_dir or db.parent == DEFAULT_HOME:
+        try:
+            os.chmod(db.parent, 0o700)
+        except OSError as e:
+            warn(f"could not restrict {db.parent}: {e}")
+    for suf in ("", "-wal", "-shm", "-journal"):
+        p = Path(str(db) + suf)
+        try:
+            if p.exists():
+                os.chmod(p, 0o600)
+        except OSError as e:
+            warn(f"could not restrict {p}: {e}")
+
+
 def connect(db: Path) -> sqlite3.Connection:
-    db.parent.mkdir(parents=True, exist_ok=True)
+    created = not db.parent.exists()
+    db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.umask(0o077)  # files SQLite creates later (-wal, -shm) are private too
     c = sqlite3.connect(str(db), timeout=5)
     c.execute("pragma journal_mode=wal")
     c.executescript("""
@@ -150,6 +247,7 @@ def connect(db: Path) -> sqlite3.Connection:
     create virtual table if not exists ep_fts using fts5(body, content='ep', content_rowid='id', tokenize='trigram');
     create table if not exists src(path text primary key, pos integer, mtime real);
     """)
+    secure(db, created)
     return c
 
 
@@ -162,19 +260,31 @@ def strength_of(who: str, text: str, kind: str) -> float:
     return s
 
 
+def redact(s: str) -> str:
+    for r in SECRET_RES:
+        s = r.sub(REDACTED, s)
+    for r in SECRET_KEEP_RES:
+        s = r.sub(lambda m: m.group(1) + REDACTED, s)
+    return s
+
+
 def act_of(b: dict) -> str:
-    """One line describing a tool call: what the assistant *did*, not only what it said."""
-    name, i = b.get("name", ""), b.get("input") or {}
+    """One line describing a tool call: what the assistant *did*, not only what it said. Secrets are masked."""
+    name = b.get("name") if isinstance(b.get("name"), str) else ""
+    i = b.get("input") if isinstance(b.get("input"), dict) else {}
+
+    def f(k: str, n: int = 300) -> str:
+        return redact(str(i.get(k, "")))[:n]
     if name in ("Bash", "PowerShell"):
-        return f"[{name}] {i.get('description', '')}: {str(i.get('command', ''))[:300]}"
+        return f"[{name}] {f('description')}: {f('command')}"
     if name in ("Edit", "Write", "Read", "NotebookEdit"):
-        return f"[{name}] {i.get('file_path', '')}"
+        return f"[{name}] {f('file_path')}"
     if name in ("Grep", "Glob"):
-        return f"[{name}] {i.get('pattern', '')} {i.get('path', '')}"
+        return f"[{name}] {f('pattern')} {f('path')}"
     if name in ("Agent", "Task"):
-        return f"[{name}] {i.get('description', '')}: {str(i.get('prompt', ''))[:300]}"
+        return f"[{name}] {f('description')}: {f('prompt')}"
     if name.startswith("mcp__"):
-        return f"[{name.split('__')[-1]}] " + json.dumps(i, ensure_ascii=False)[:200]
+        return f"[{name.split('__')[-1]}] " + redact(json.dumps(i, ensure_ascii=False))[:200]
     return f"[{name}]" if name else ""
 
 
@@ -182,7 +292,10 @@ def text_of(msg: dict) -> str:
     c = msg.get("content")
     if isinstance(c, str):
         return c
-    return "\n".join(b.get("text", "") for b in c or [] if isinstance(b, dict) and b.get("type") == "text")
+    if not isinstance(c, list):
+        return ""
+    return "\n".join(b["text"] for b in c
+                     if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
 
 
 def add(c, ts, who, sess, seq, kind, body, uid=None) -> bool:
@@ -191,7 +304,7 @@ def add(c, ts, who, sess, seq, kind, body, uid=None) -> bool:
         return False
     if kind != "semantic":
         body = body[:4000]  # notes are already chunked
-    uid = uid or f"{kind}:{ts}:{hashlib.md5(body.encode()).hexdigest()}"
+    uid = uid or f"{kind}:{sess}:{ts}:{hashlib.md5(body.encode()).hexdigest()}"
     cur = c.execute("insert or ignore into ep(ts,who,sess,seq,kind,strength,body,uid) values(?,?,?,?,?,?,?,?)",
                     (ts, who, sess, seq, kind, strength_of(who, body, kind), body, uid))
     if not cur.rowcount:
@@ -200,52 +313,82 @@ def add(c, ts, who, sess, seq, kind, body, uid=None) -> bool:
     return True
 
 
+def ingest_line(c, raw: bytes, sess: str, seq: int) -> int:
+    """Index one log line; returns the new sequence number. Unexpected shapes are skipped."""
+    if b'"type":"user"' not in raw and b'"type":"assistant"' not in raw:
+        return seq
+    if b'"type":"user"' in raw[:400] and b'"tool_result"' in raw:
+        return seq  # tool output (images, long logs), not the user's words
+    d = json.loads(raw)
+    if not isinstance(d, dict) or d.get("type") not in ("user", "assistant"):
+        return seq
+    if d.get("isMeta") or d.get("isCompactSummary"):
+        return seq
+    m = d.get("message")
+    if not isinstance(m, dict):
+        return seq
+    ts = d.get("timestamp")
+    ts = ts[:16].replace("T", " ") if isinstance(ts, str) else ""  # UTC
+    uuid = d.get("uuid") if isinstance(d.get("uuid"), str) else None
+    if d["type"] == "assistant" and isinstance(m.get("content"), list):
+        for k, b in enumerate(m["content"]):
+            if isinstance(b, dict) and b.get("type") == "tool_use":
+                a = act_of(b)
+                if a and add(c, ts, "assistant_tool", sess, seq + 1, "episode", a, f"{uuid}:{k}" if uuid else None):
+                    seq += 1
+    t = SR.sub("", text_of(m)).strip()
+    if not t or NOT_USER.match(t):
+        return seq
+    who = "user" if d["type"] == "user" else "assistant"
+    if who == "user" and "<pasted_content" in t:
+        who = "user_paste"
+    if add(c, ts, who, sess, seq + 1, "episode", t, uuid):
+        seq += 1
+    return seq
+
+
 def ingest_jsonl(c, path: Path, deadline: float) -> bool:
     key = str(path)
-    st = path.stat()
+    try:
+        st = path.stat()
+    except OSError:
+        return True
     row = c.execute("select pos from src where path=?", (key,)).fetchone()
     pos = row[0] if row else 0
     if pos >= st.st_size:
         return True
-    sess = path.stem[:8]
+    sess = path.stem  # full session id (shown shortened)
     seq = c.execute("select coalesce(max(seq),0) from ep where sess=?", (sess,)).fetchone()[0]
-    with open(path, "rb") as f:
-        f.seek(pos)
-        for raw in f:
-            if not raw.endswith(b"\n"):
-                break  # line still being written: next run
-            pos += len(raw)
-            if b'"type":"user"' not in raw and b'"type":"assistant"' not in raw:
-                continue
-            if b'"type":"user"' in raw[:400] and b'"tool_result"' in raw:
-                continue  # tool output (images, long logs), not the user's words
-            try:
-                d = json.loads(raw)
-            except ValueError:
-                continue
-            if d.get("isMeta") or d.get("isCompactSummary") or d.get("type") not in ("user", "assistant"):
-                continue
-            m = d.get("message") or {}
-            ts = (d.get("timestamp") or "")[:16].replace("T", " ")  # UTC
-            if d["type"] == "assistant":
-                for k, b in enumerate(m.get("content") or []):
-                    if isinstance(b, dict) and b.get("type") == "tool_use":
-                        a = act_of(b)
-                        if a and add(c, ts, "assistant_tool", sess, seq + 1, "episode", a, f"{d.get('uuid')}:{k}"):
-                            seq += 1
-            t = SR.sub("", text_of(m)).strip()
-            if not t or NOT_USER.match(t):
-                continue
-            who = "user" if d["type"] == "user" else "assistant"
-            if who == "user" and "<pasted_content" in t:
-                who = "user_paste"
-            if add(c, ts, who, sess, seq + 1, "episode", t, d.get("uuid")):
-                seq += 1
-            if time.time() > deadline:
-                c.execute("insert or replace into src values(?,?,?)", (key, pos, st.st_mtime))
-                return False
+    finished = True
+    try:
+        with open(path, "rb") as f:
+            f.seek(pos)
+            while True:
+                if time.time() > deadline:
+                    finished = False
+                    break
+                raw = f.readline(MAX_LINE + 1)
+                if not raw:
+                    break
+                if not raw.endswith(b"\n"):
+                    if len(raw) <= MAX_LINE:
+                        break  # line still being written: next run
+                    pos += len(raw)  # oversized line: skip to its end
+                    while time.time() <= deadline:
+                        chunk = f.readline(1 << 20)
+                        pos += len(chunk)
+                        if not chunk or chunk.endswith(b"\n"):
+                            break
+                    continue
+                pos += len(raw)
+                try:
+                    seq = ingest_line(c, raw, sess, seq)
+                except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
+                    continue  # malformed line: skip it, keep going
+    except OSError:
+        pass
     c.execute("insert or replace into src values(?,?,?)", (key, pos, st.st_mtime))
-    return True
+    return finished
 
 
 def chunks_of(body: str) -> list[str]:
@@ -264,83 +407,153 @@ def chunks_of(body: str) -> list[str]:
     return [x for x in out if x.strip()]
 
 
-def drop_semantic(c, sess: str) -> None:
-    for i, b in c.execute("select id, body from ep where sess=? and kind='semantic'", (sess,)).fetchall():
+def drop_rows(c, sess: str, kind: str) -> int:
+    rows = c.execute("select id, body from ep where sess=? and kind=?", (sess, kind)).fetchall()
+    for i, b in rows:
         c.execute("insert into ep_fts(ep_fts, rowid, body) values('delete',?,?)", (i, b))
         c.execute("delete from ep where id=?", (i,))
+    return len(rows)
 
 
-def unique_files(paths) -> list[Path]:
-    """Resolve symlinks/junctions and drop duplicates (a linked project folder is read once)."""
-    seen, out = set(), []
+def is_link(p: Path) -> bool:
+    return p.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(p))
+
+
+def inside(p: Path, root: Path) -> bool:
+    try:
+        p.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def safe_files(paths, root: Path, seen: set) -> list[Path]:
+    """Real files under root only: links that point outside root are not followed; duplicates dropped."""
+    try:
+        root_r = root.resolve()
+    except OSError:
+        return []
+    out = []
     for p in paths:
+        p = Path(p)
         try:
-            r = Path(p).resolve()
+            if p.is_symlink():
+                continue
+            r = p.resolve()
+            if not inside(r, root_r) or not r.is_file():
+                continue
         except OSError:
             continue
         k = os.path.normcase(str(r))
-        if k not in seen and r.is_file():
+        if k not in seen:
             seen.add(k)
             out.append(r)
     return out
 
 
-def note_files() -> list[Path]:
+def walk_md(root: Path, deadline: float) -> tuple[list[str], bool]:
     found = []
-    for g in S.memory_globs:
-        found += glob.glob(os.path.expanduser(g), recursive=True)
+    for d, dirs, files in os.walk(root, followlinks=False):
+        if time.time() > deadline:
+            return found, False
+        dirs[:] = [x for x in dirs if x not in SKIP_DIRS and not x.startswith(".") and not is_link(Path(d) / x)]
+        found += [os.path.join(d, f) for f in files if f.lower().endswith(".md")]
+    return found, True
+
+
+def note_files(deadline: float) -> tuple[list[Path], bool]:
+    seen, out, complete = set(), [], True
+    for pattern, root in S.memory:
+        out += safe_files(glob.glob(pattern, recursive=True), root, seen)
     for d in S.extra:
-        if d.is_file():
-            found.append(d)
+        if d.is_file() and not is_link(d):
+            if d.suffix.lower() == ".md":
+                out += safe_files([d], d.parent, seen)
+            else:
+                warn(f"--extra takes folders or .md files: {d}")
         elif d.is_dir():
-            for p in d.rglob("*.md"):
-                rel = p.relative_to(d).parts[:-1]
-                if not any(x in SKIP_DIRS or x.startswith(".") for x in rel):
-                    found.append(p)
+            found, ok = walk_md(d, deadline)
+            complete = complete and ok
+            out += safe_files(found, d, seen)
         else:
-            print(f"omoidasu: --extra not found: {d}", file=sys.stderr)
-    return [p for p in unique_files(found) if not COPY_RE.search(p.name)]
+            warn(f"--extra not found: {d}")
+    return [p for p in out if not COPY_RE.search(p.name)], complete
 
 
 def ingest_notes(c, deadline: float) -> bool:
     # Notes whose file is gone are forgotten.
     for (sess,) in c.execute("select distinct sess from ep where kind='semantic'").fetchall():
         if not Path(sess).is_file():
-            drop_semantic(c, sess)
+            drop_rows(c, sess, "semantic")
             c.execute("delete from src where path=?", (sess,))
-    for p in note_files():
+    files, done = note_files(deadline)
+    for p in files:
         if time.time() > deadline:
             return False
         key = str(p)
-        mt = p.stat().st_mtime
-        row = c.execute("select mtime, pos from src where path=?", (key,)).fetchone()
-        if row and row[0] >= mt and row[1] == CHUNK_VER:
+        try:
+            st = p.stat()
+        except OSError:
             continue
-        drop_semantic(c, key)
+        row = c.execute("select mtime, pos from src where path=?", (key,)).fetchone()
+        if row and row[0] >= st.st_mtime and row[1] == CHUNK_VER:
+            continue
+        drop_rows(c, key, "semantic")
+        c.execute("insert or replace into src values(?,?,?)", (key, CHUNK_VER, st.st_mtime))
+        if st.st_size > MAX_NOTE:
+            warn(f"skipped (larger than {MAX_NOTE >> 20} MB): {p}")
+            continue
         try:
             body = p.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
             continue
-        ts = time.strftime("%Y-%m-%d %H:%M", time.gmtime(mt))
+        ts = time.strftime("%Y-%m-%d %H:%M", time.gmtime(st.st_mtime))
         for k, ch in enumerate(chunks_of(body)):
             add(c, ts, "memory", key, k, "semantic", p.name + "\n" + ch,
                 f"semantic:{key}:{k}:{hashlib.md5(ch.encode()).hexdigest()}")
-        c.execute("insert or replace into src values(?,?,?)", (key, CHUNK_VER, mt))
-    return True
+    return done
+
+
+def log_files() -> list[Path]:
+    logs = safe_files(glob.glob(os.path.join(glob.escape(str(S.projects)), "*", "*.jsonl")), S.projects, set())
+
+    def mtime(p: Path) -> float:
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
+    return sorted(logs, key=mtime, reverse=True)
 
 
 def ingest(c, budget: float) -> bool:
-    deadline = time.time() + budget
-    done = ingest_notes(c, deadline)
+    start = time.time()
+    deadline = start + budget
+    done = ingest_notes(c, start + budget * NOTE_SHARE)
     c.commit()
-    logs = unique_files(glob.glob(str(S.projects / "*" / "*.jsonl")))
-    logs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    for p in logs:  # newest conversation first
+    for p in log_files():  # newest conversation first
         if time.time() > deadline:
             return False
         done = ingest_jsonl(c, p, deadline) and done
         c.commit()
     return done
+
+
+def prune(c) -> None:
+    """Forget sessions whose log file no longer exists, then re-read the remaining logs."""
+    paths = [p for (p,) in c.execute("select path from src where path like '%.jsonl'").fetchall()]
+    alive = {Path(p).stem for p in paths if Path(p).is_file()}
+    n, files = 0, 0
+    for p in paths:
+        if Path(p).is_file():
+            continue
+        files += 1
+        if Path(p).stem not in alive:
+            n += drop_rows(c, Path(p).stem, "episode")
+        c.execute("delete from src where path=?", (p,))
+    # Copies of the dropped messages in other (resumed) logs were skipped as duplicates; read logs again.
+    c.execute("update src set pos=0 where path like '%.jsonl'")
+    c.commit()
+    print(f"pruned {n} entries from {files} missing log files; re-reading the remaining logs", flush=True)
 
 
 # --------------------------------------------------------------------------- recall
@@ -363,6 +576,10 @@ def effective_strength(who, body, kind, st, rc) -> float:
     return base * min(st / base * (1 + math.log1p(rc)), REINFORCE_CAP)
 
 
+def like(w: str) -> str:
+    return "%" + w.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
 def recall(c, words: list[str], n: int) -> list[tuple]:
     # Long words (3+ chars): walk the FTS index newest-first and score the newest 1500 hits (stops early).
     # Notes are few, so they are searched in full (old but strong memories are not lost).
@@ -371,11 +588,12 @@ def recall(c, words: list[str], n: int) -> list[tuple]:
     short_w = [w for w in words if len(w) < 3]
     base = ("select ep.id, ep.ts, ep.who, ep.sess, ep.seq, ep.kind, ep.strength, ep.recalls, ep.body, {bm} "
             "from {frm} where {cond}")
+    lk = "ep.body like ? escape '\\'"
     rows = []
     if long_w:
         q = " AND ".join('"' + w.replace('"', '""') + '"' for w in long_w)
-        extra = "".join(" and ep.body like ?" for _ in short_w)
-        args = [q] + [f"%{w}%" for w in short_w]
+        extra = "".join(" and " + lk for _ in short_w)
+        args = [q] + [like(w) for w in short_w]
         frm = "ep_fts join ep on ep.id = ep_fts.rowid"
         rows += c.execute(base.format(bm="bm25(ep_fts)", frm=frm, cond="ep_fts match ?" + extra)
                           + " order by ep_fts.rowid desc limit 1500", args).fetchall()
@@ -383,11 +601,11 @@ def recall(c, words: list[str], n: int) -> list[tuple]:
                           + " order by bm25(ep_fts) limit 400", args).fetchall()
     else:
         top = c.execute("select coalesce(max(id),0) from ep").fetchone()[0]
-        like = " and ".join("ep.body like ?" for _ in short_w)
-        args = [top - 300000] + [f"%{w}%" for w in short_w]
-        rows += c.execute(base.format(bm="-1.0", frm="ep", cond="ep.id > ? and " + like)
+        cond = " and ".join(lk for _ in short_w)
+        args = [top - 300000] + [like(w) for w in short_w]
+        rows += c.execute(base.format(bm="-1.0", frm="ep", cond="ep.id > ? and " + cond)
                           + " order by ep.id desc limit 600", args).fetchall()
-        rows += c.execute(base.format(bm="-1.0", frm="ep", cond="ep.kind='semantic' and " + like), args[1:]).fetchall()
+        rows += c.execute(base.format(bm="-1.0", frm="ep", cond="ep.kind='semantic' and " + cond), args[1:]).fetchall()
     seen, scored = set(), []
     lw = [w.lower() for w in short_w]
     for r in rows:
@@ -425,6 +643,10 @@ def reinforce(c, hits, now: float) -> None:
                   "where id = ?", (now, cap, i))
 
 
+def clean(s: str) -> str:
+    return CTRL_RE.sub(" ", s)
+
+
 def first_pos(text: str, words: list[str]) -> int:
     t = text.lower()
     ks = [t.find(w.lower()) for w in words]
@@ -456,42 +678,47 @@ def snippet(body: str, words: list[str], width: int = 110) -> str:
 
 
 def show(c, hits, words: list[str]) -> None:
+    def lab(who: str) -> str:
+        return clean(S.labels.get(who, who))
     for r in hits:
         i, ts, who, sess, seq, kind, st, rc, body, bm = r
         if kind == "episode":
             e = utc_epoch(ts)  # logs are in UTC; show local time
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(e)) if e is not None else ts
-            print(f"[{when}] {S.labels.get(who, who)}({sess}): {snippet(body, words)}")
+            print(clean(f"[{when}] ") + f"{lab(who)}({clean(sess[:8])}): {clean(snippet(body, words))}")
             if time.time() - T0 < TOTAL_BUDGET - 0.5:
                 nbs = c.execute("select who, body from ep where sess=? and seq<? and who!='assistant_tool' "
                                 "order by seq desc limit 1", (sess, seq)).fetchall()
                 nbs += c.execute("select who, body from ep where sess=? and seq>? and who!='assistant_tool' "
                                  "order by seq limit 1", (sess, seq)).fetchall()
                 for nw, nb in nbs:
-                    print(f"    └ {S.labels.get(nw, nw)}: {snippet(nb, words, 70)}")
+                    print(f"    └ {lab(nw)}: {clean(snippet(nb, words, 70))}")
         else:
-            ls = line_hits(body.split("\n", 1)[-1], words) or [snippet(body.split("\n", 1)[-1], words)]
-            print(f"[{S.labels['memory']} {Path(sess).name}] {ls[0]}")
+            text = body.split("\n", 1)[-1]
+            ls = line_hits(text, words) or [snippet(text, words)]
+            print(f"[{lab('memory')} {clean(Path(sess).name)}] {clean(ls[0])}")
             for ln in ls[1:]:
-                print(f"    ・{ln}")
+                print(f"    ・{clean(ln)}")
 
 
 # --------------------------------------------------------------------------- main
 
-def parse_args(argv=None) -> argparse.Namespace:
+def make_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="omoidasu", description="Recall from Claude Code logs and memory notes (local, no API).")
     ap.add_argument("words", nargs="*", help="cue words (all must match)")
     ap.add_argument("--n", type=int, default=8, help="number of hits (default 8)")
     ap.add_argument("--build", action="store_true", help="index everything now (first run)")
+    ap.add_argument("--prune", action="store_true", help="forget sessions whose log file was deleted, then re-read logs")
     ap.add_argument("--db", help="database path (env OMOIDASU_DB; default ~/.omoidasu/kioku.db)")
     ap.add_argument("--projects", help="Claude Code projects folder (default ~/.claude/projects)")
     ap.add_argument("--memory", action="append", metavar="GLOB", help="glob of memory notes (repeatable; default <projects>/*/memory/*.md)")
-    ap.add_argument("--extra", action="append", metavar="DIR", help="extra folder (or .md file) to index (repeatable)")
-    ap.add_argument("--label", action="append", metavar="ROLE=TEXT", help="display name, e.g. user=Director assistant=Ai")
+    ap.add_argument("--extra", action="append", metavar="DIR", help="extra folder or .md file to index (repeatable)")
+    ap.add_argument("--label", action="extend", nargs="+", metavar="ROLE=TEXT",
+                    help="display names, e.g. --label user=わたし assistant=Claude")
     ap.add_argument("--strong", action="append", metavar="WORD", help="extra strong word (repeatable)")
     ap.add_argument("--config", help="config JSON (env OMOIDASU_CONFIG; default ~/.omoidasu/config.json)")
     ap.add_argument("--version", action="version", version=f"omoidasu {__version__}")
-    return ap.parse_intermixed_args(argv)
+    return ap
 
 
 def main(argv=None) -> None:
@@ -501,22 +728,34 @@ def main(argv=None) -> None:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:  # noqa: BLE001
         pass
-    args = parse_args(argv)
-    S = Settings(args)
-    if not args.build and not args.words:
-        parse_args(["--help"])
-        return
+    ap = make_parser()
+    args = ap.parse_intermixed_args(argv)
+    # --label takes several ROLE=TEXT values; anything else after it is a cue word.
+    labels = [x for x in args.label or [] if LABEL_RE.match(x)]
+    words = [w.strip() for w in list(args.words) + [x for x in args.label or [] if not LABEL_RE.match(x)]]
+    if any(not w for w in words):
+        warn("empty cue word")
+        ap.print_usage(sys.stderr)
+        sys.exit(2)
+    if args.n < 1:
+        die("--n must be 1 or more")
+    S = Settings(args, labels)
+    if not (args.build or args.prune or words):
+        ap.print_help()
+        sys.exit(2)
     c = connect(S.db)
-    if args.build:
+    if args.prune:
+        prune(c)
+    if args.build or args.prune:
         while not ingest(c, 600):
             print("... continuing", flush=True)
         print("indexed", c.execute("select count(*) from ep").fetchone()[0], "entries in", f"{time.time() - T0:.1f}s")
-        if not args.words:
+        if not words:
             return
     done = ingest(c, INGEST_BUDGET)
-    hits = recall(c, args.words, args.n)
+    hits = recall(c, words, args.n)
     reinforce(c, hits, time.time())
-    show(c, hits, args.words)
+    show(c, hits, words)
     c.commit()
     tail = "" if done else " (index not fully caught up; continues next run)"
     print(f"--- {len(hits)} hits {time.time() - T0:.1f}s{tail}")
