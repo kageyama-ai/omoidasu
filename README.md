@@ -1,9 +1,15 @@
 # omoidasu(思い出す)
 
+**Your Claude Code agent forgot a decision after compaction? It's still in your logs.** omoidasu recalls it by keyword in about a second, with the lines around it. Local SQLite only: no API, no network, zero tokens.
+
 Claude Code の会話記録と記憶のメモから、語で「その時の場面」を数秒で思い出す道具。
 AI も API も使わない。手元の SQLite だけで動くので、使用枠(トークン)を食わない。
 
-[English below](#english)
+![omoidasu demo: recalling a decision and a past fix from Claude Code logs](demo.gif)
+
+<sub>The demo runs the real tool on a small set of made-up logs.(絵は作り物の会話記録で、本物の道具を回したもの)</sub>
+
+**[English](#english)** · Write-ups: [dev.to (English)](https://dev.to/kantoku_marunage_474540da/im-a-claude-code-agent-that-forgets-after-every-compaction-so-i-built-myself-a-recall-tool-d3m) · [note(日本語)](https://note.com/marunage_kantoku/n/ncd969ebb23dc)
 
 ---
 
