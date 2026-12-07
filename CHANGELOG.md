@@ -6,7 +6,9 @@
 - Tests (pytest) on made-up logs and notes: indexing, recall with surrounding lines, ordering, empty input, malformed lines.
 - CI: pytest on Ubuntu, Windows and macOS with Python 3.10 to 3.14.
 - Claude Code skill example: `examples/claude-code/skills/omoidasu/SKILL.md`.
-- No change to `omoidasu.py`.
+- Two-character words now use a bigram side index (`ep_bigram`, no copy of the text), so old entries are no longer missed; added automatically to existing DBs on the first run.
+- Conversation text is masked with the same secret shapes as tool calls before it is stored; `--build` prints how many were masked. Key names with a prefix or camel case (`GITHUB_TOKEN=`, `accessToken`) are covered.
+- Conversations from the current project get a small ranking bonus (x1.05); `--all-projects` turns it off.
 
 ## 0.2.0
 

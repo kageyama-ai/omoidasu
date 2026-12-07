@@ -91,7 +91,7 @@ NOT_USER = re.compile(r"\s*(<task-notification>|<local-command|<command-|\[Reque
 COPY_RE = re.compile(r"\.bak|~$|\.orig$|\.swp$", re.I)
 SKIP_DIRS = {"node_modules", "__pycache__", "venv", ".venv"}
 
-# Common secret shapes, masked in recorded tool calls (commands, MCP arguments) before they are stored.
+# Common secret shapes masked before indexing conversation text and tool calls.
 REDACTED = "[REDACTED]"
 SECRET_RES = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)", re.S),
@@ -101,7 +101,8 @@ SECRET_RES = [
 ]
 SECRET_KEEP_RES = [  # (pattern, kept group): keep the key name, mask the value
     re.compile(r"(?i)(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{12,}"),
-    re.compile(r"(?i)((?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|auth)[\"']?\s*[=:]\s*[\"']?)[^\s\"'&,;}]+"),
+    re.compile(r"""(?ix)((?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|auth)["']?\s*[=:]\s*)
+                   (?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:bearer\s+)?[^\s"'&,;}]+)"""),
     re.compile(r"(?i)((?<![\w-])--?(?:password|passwd|token|access-token|secret|api-key|apikey)[ =])[^\s|;&]+"),
     re.compile(r"(://[^/\s:@]+:)[^@\s/]+(?=@)"),
 ]
@@ -187,6 +188,8 @@ class Settings:
 
         self.db = Path(args.db or os.environ.get("OMOIDASU_DB") or cfg_str("db") or DEFAULT_HOME / "kioku.db").expanduser()
         self.projects = Path(args.projects or cfg_str("projects") or "~/.claude/projects").expanduser()
+        self.all_projects = args.all_projects
+        self.redactions = 0
         mem = args.memory or cfg_list("memory", True)
         if mem:  # user globs: the root is the fixed leading part of each pattern
             self.memory = [(os.path.expanduser(g), glob_root(os.path.expanduser(g))) for g in mem]
@@ -233,6 +236,31 @@ def secure(db: Path, created_dir: bool) -> None:
             warn(f"could not restrict {p}: {e}")
 
 
+ASCII_FOLD = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def bigram_tokens(body: str) -> str:
+    # SQLite LIKE folds only ASCII and stops at NUL. Hex keeps punctuation literal.
+    text = body.partition("\0")[0].translate(ASCII_FOLD)
+    pairs = {text[i:i + 2] for i in range(len(text) - 1)}
+    return " ".join(pair.encode().hex() for pair in pairs)
+
+
+def ensure_bigram_index(c):
+    exists = "select 1 from sqlite_master where name='ep_bigram'"
+    if c.execute(exists).fetchone():
+        return
+    with c:
+        c.execute("begin immediate")
+        if c.execute(exists).fetchone():  # another opener finished first
+            return
+        c.execute("""create virtual table ep_bigram using fts5(
+            tokens, content='', tokenize='ascii', detail=none, columnsize=0)""")
+        entries = c.execute("select id, body from ep")
+        c.executemany("insert into ep_bigram(rowid,tokens) values(?,?)",
+                      ((i, bigram_tokens(body)) for i, body in entries))
+
+
 def connect(db: Path) -> sqlite3.Connection:
     created = not db.parent.exists()
     db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -248,6 +276,7 @@ def connect(db: Path) -> sqlite3.Connection:
     create table if not exists src(path text primary key, pos integer, mtime real);
     """)
     secure(db, created)
+    ensure_bigram_index(c)
     return c
 
 
@@ -262,9 +291,17 @@ def strength_of(who: str, text: str, kind: str) -> float:
 
 def redact(s: str) -> str:
     for r in SECRET_RES:
-        s = r.sub(REDACTED, s)
+        s, count = r.subn(REDACTED, s)
+        S.redactions += count
+
+    def mask_value(m):
+        value = m.group(0)[len(m.group(1)):]
+        if REDACTED not in value:
+            S.redactions += 1
+        return m.group(1) + REDACTED
+
     for r in SECRET_KEEP_RES:
-        s = r.sub(lambda m: m.group(1) + REDACTED, s)
+        s = r.sub(mask_value, s)
     return s
 
 
@@ -310,6 +347,7 @@ def add(c, ts, who, sess, seq, kind, body, uid=None) -> bool:
     if not cur.rowcount:
         return False  # already remembered (e.g. copied into a resumed session)
     c.execute("insert into ep_fts(rowid, body) values(?,?)", (cur.lastrowid, body))
+    c.execute("insert into ep_bigram(rowid,tokens) values(?,?)", (cur.lastrowid, bigram_tokens(body)))
     return True
 
 
@@ -342,7 +380,7 @@ def ingest_line(c, raw: bytes, sess: str, seq: int) -> int:
     who = "user" if d["type"] == "user" else "assistant"
     if who == "user" and "<pasted_content" in t:
         who = "user_paste"
-    if add(c, ts, who, sess, seq + 1, "episode", t, uuid):
+    if add(c, ts, who, sess, seq + 1, "episode", redact(t), uuid):
         seq += 1
     return seq
 
@@ -410,6 +448,7 @@ def chunks_of(body: str) -> list[str]:
 def drop_rows(c, sess: str, kind: str) -> int:
     rows = c.execute("select id, body from ep where sess=? and kind=?", (sess, kind)).fetchall()
     for i, b in rows:
+        c.execute("insert into ep_bigram(ep_bigram,rowid,tokens) values('delete',?,?)", (i, bigram_tokens(b)))
         c.execute("insert into ep_fts(ep_fts, rowid, body) values('delete',?,?)", (i, b))
         c.execute("delete from ep where id=?", (i,))
     return len(rows)
@@ -580,10 +619,25 @@ def like(w: str) -> str:
     return "%" + w.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
+def current_sessions(c) -> set[str]:
+    if S.all_projects:
+        return set()
+    cwd = Path.cwd()
+    root = S.projects.resolve()
+    # Claude Code uses a sanitized absolute working directory as the project name.
+    # Prefer the nearest indexed project when invoked from a subdirectory.
+    folders = [root / re.sub(r"[^A-Za-z0-9]", "-", str(p)) for p in (cwd, *cwd.parents)]
+    by_folder = {}
+    for (path,) in c.execute("select path from src where path like '%.jsonl'"):
+        log = Path(path)
+        by_folder.setdefault(log.parent, set()).add(log.stem)
+    return next((by_folder[p] for p in folders if p in by_folder), set())
+
+
 def recall(c, words: list[str], n: int) -> list[tuple]:
     # Long words (3+ chars): walk the FTS index newest-first and score the newest 1500 hits (stops early).
     # Notes are few, so they are searched in full (old but strong memories are not lost).
-    # Only short words (1-2 chars): trigram cannot index them; scan the newest 300k rows with LIKE.
+    # Two-character cues walk the bigram index newest-first, with a separate pass for notes.
     long_w = [w for w in words if len(w) >= 3]
     short_w = [w for w in words if len(w) < 3]
     base = ("select ep.id, ep.ts, ep.who, ep.sess, ep.seq, ep.kind, ep.strength, ep.recalls, ep.body, {bm} "
@@ -599,6 +653,27 @@ def recall(c, words: list[str], n: int) -> list[tuple]:
                           + " order by ep_fts.rowid desc limit 1500", args).fetchall()
         rows += c.execute(base.format(bm="bm25(ep_fts)", frm=frm, cond="ep_fts match ? and ep.kind='semantic'" + extra)
                           + " order by bm25(ep_fts) limit 400", args).fetchall()
+    elif any(len(w) == 2 for w in short_w):
+        pairs = [bigram_tokens(w) for w in short_w if len(w) == 2]
+        singles = [w for w in short_w if len(w) == 1]
+        frm = "ep_bigram join ep on ep.id = ep_bigram.rowid"
+        cond = "ep_bigram match ?" + "".join(" and " + lk for _ in singles)
+        args = [" AND ".join(pairs)] + [like(w) for w in singles]
+        # Use the same candidate budget as trigram recall. One extra hit detects
+        # overflow without counting every posting or scoring every match.
+        limit = 1500
+        rows = c.execute(base.format(bm="-1.0", frm=frm, cond=cond)
+                         + " order by ep_bigram.rowid desc limit ?", [*args, limit + 1]).fetchall()
+        if len(rows) > limit:
+            rows.pop()
+            # Notes keep their full history even for common cues. Search them
+            # directly to avoid walking all matching episode postings again.
+            note_cond = "ep.kind='semantic'" + "".join(" and " + lk for _ in short_w)
+            notes = c.execute(base.format(bm="-1.0", frm="ep", cond=note_cond),
+                              [like(w) for w in short_w])
+            candidates = {row[0]: row for row in rows}
+            candidates.update((row[0], row) for row in notes)
+            rows = [candidates[i] for i in sorted(candidates, reverse=True)]
     else:
         top = c.execute("select coalesce(max(id),0) from ep").fetchone()[0]
         cond = " and ".join(lk for _ in short_w)
@@ -607,11 +682,15 @@ def recall(c, words: list[str], n: int) -> list[tuple]:
                           + " order by ep.id desc limit 600", args).fetchall()
         rows += c.execute(base.format(bm="-1.0", frm="ep", cond="ep.kind='semantic' and " + cond), args[1:]).fetchall()
     seen, scored = set(), []
+    local = current_sessions(c)
+    decay = {}
     lw = [w.lower() for w in short_w]
     for r in rows:
         i, ts, who, sess, seq, kind, st, rc, body, bm = r
         key = body[:300]  # the same text said again at another time
-        if key in seen:
+        is_local = kind == "episode" and sess in local
+        # A local copy can compete with the first copy on score.
+        if key in seen and not is_local:
             continue
         seen.add(key)
         if long_w:
@@ -619,12 +698,20 @@ def recall(c, words: list[str], n: int) -> list[tuple]:
         else:  # short words: score by occurrences (note title line excluded)
             text = (body.split("\n", 1)[-1] if kind == "semantic" else body).lower()
             cue = sum(math.log1p(text.count(w)) for w in lw) or 0.1
-        forget = (1 + age_days(ts)) ** -0.5 if kind == "episode" else 1.0
-        scored.append((cue * forget * effective_strength(who, body, kind, st, rc), r))
+        if kind == "episode" and ts not in decay:
+            decay[ts] = (1 + age_days(ts)) ** -0.5
+        forget = decay[ts] if kind == "episode" else 1.0
+        bonus = 1.05 if is_local else 1.0
+        scored.append((cue * forget * effective_strength(who, body, kind, st, rc) * bonus, r))
     scored.sort(key=lambda x: -x[0])
     # At most 2 hits per (session, day, kind), so today's repetitions don't bury older memories.
     out, per = [], {}
+    seen.clear()
     for _, r in scored:
+        key = r[8][:300]
+        if key in seen:
+            continue
+        seen.add(key)
         k = (r[3], r[1][:10], r[5])
         if per.get(k, 0) >= 2:
             continue
@@ -708,6 +795,7 @@ def make_parser() -> argparse.ArgumentParser:
     ap.add_argument("words", nargs="*", help="cue words (all must match)")
     ap.add_argument("--n", type=int, default=8, help="number of hits (default 8)")
     ap.add_argument("--build", action="store_true", help="index everything now (first run)")
+    ap.add_argument("--all-projects", action="store_true", help="disable the current project's ranking bonus")
     ap.add_argument("--prune", action="store_true", help="forget sessions whose log file was deleted, then re-read logs")
     ap.add_argument("--db", help="database path (env OMOIDASU_DB; default ~/.omoidasu/kioku.db)")
     ap.add_argument("--projects", help="Claude Code projects folder (default ~/.claude/projects)")
@@ -750,6 +838,8 @@ def main(argv=None) -> None:
         while not ingest(c, 600):
             print("... continuing", flush=True)
         print("indexed", c.execute("select count(*) from ep").fetchone()[0], "entries in", f"{time.time() - T0:.1f}s")
+        if args.build:
+            print(f"redacted {S.redactions} secret occurrences during ingestion")
         if not words:
             return
     done = ingest(c, INGEST_BUDGET)

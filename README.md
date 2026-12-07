@@ -79,6 +79,7 @@ python omoidasu.py <語> --n 20              # 件数
 python omoidasu.py --build                  # 全部を取り込む(初回)
 python omoidasu.py <語> --extra <フォルダ>  # 会話と記憶の外の .md も索引に入れる(フォルダか .md ファイル・何度でも)
 python omoidasu.py <語> --label user=わたし assistant=Claude   # 名札を替える
+python omoidasu.py <語> --all-projects      # 今いるプロジェクトの会話を少し上に出すのをやめる
 python omoidasu.py --prune                  # 消した会話記録の発言を索引から消す(残りを読み直すので --build ほどかかる)
 ```
 
@@ -145,10 +146,10 @@ python omoidasu.py <語> --db ~/.omoidasu/work_a.db --projects ~/.claude/project
 
 ## 限り
 
-- trigram なので、**3字より短い語**(1〜2字)は索引が効かない。その時は新しい 30 万件の中を順に探すので、遅く・古い物が漏れる。なるべく3字以上の語で引く。
+- **2字の語**は、2字用の補助の索引で引く(新しい 1,500 件までと、記憶メモの全部を採点する)。**1字の語**は索引が効かないので、新しい 30 万件の中を順に探す(遅く・古い物が漏れる)。前の版で作った DB には、入れ替えた後の最初の1回で、補助の索引が自動で足される(その回だけ時間がかかる)。
 - 意味では引けない(言い換え・類義語は当たらない)。語の一致だけ。
 - 初回の `--build` は会話記録の量に比例して時間がかかる。
-- **会話の本文はそのまま索引に入る**(貼り付けた鍵やパスワードも)。道具の呼び出し(コマンド・MCP の引数)だけは、よくある鍵の形(`sk-`・`ghp_`・`github_pat_`・`xox?-`・`AKIA`・`Bearer`・`password=` など)を伏せてから入れる。DB は人に渡さない。
+- **会話の本文も、道具の呼び出し(コマンド・MCP の引数)も**、よくある鍵の形(`sk-`・`ghp_`・`github_pat_`・`xox?-`・`AKIA`・`Bearer`・`password=`・`GITHUB_TOKEN=` など)を伏せてから索引に入れる。形で見つけるだけなので、漏れは在りうる。前の版で取り込んだ本文は伏せられていない(伏せ直すには DB を消して `--build`)。DB は人に渡さない。
 - 元の会話記録を消しても、索引には発言が残る。消したい時は `--prune`(または DB を消して `--build`)。
 - `--extra` で一度入れた .md は、そのファイルが消えるまで索引に残る。外したい時は DB を消して `--build` し直す。
 - リンク(シンボリックリンク・ジャンクション)は、指定したフォルダの外へは辿らない。
@@ -233,6 +234,7 @@ python omoidasu.py <word> --n 20            # number of hits
 python omoidasu.py --build                  # index everything (first run)
 python omoidasu.py <word> --extra <folder>  # also index *.md outside logs/memory (folder or .md file; repeatable)
 python omoidasu.py <word> --label user=Me assistant=Claude   # display names
+python omoidasu.py <word> --all-projects    # turn off the small ranking bonus for the current project
 python omoidasu.py --prune                  # forget sessions whose log was deleted (re-reads logs; takes about as long as --build)
 ```
 
@@ -279,10 +281,10 @@ Display roles for `--label ROLE=TEXT ...`: `user`, `user_paste`, `assistant`, `a
 
 ## Limitations
 
-- Trigram index: **words shorter than 3 characters** cannot use the index. Such queries scan the newest 300k entries, so they are slower and may miss old entries. Prefer words of 3+ characters.
+- **Two-character words** use a small bigram side index (the newest 1,500 hits plus all notes are scored). **One-character words** cannot use an index; they scan the newest 300k entries, so they are slower and may miss old entries. A DB made by an older version gets the side index automatically on the first run after upgrading (that run takes longer).
 - Keyword match only; no semantic/synonym search.
 - The first `--build` takes time proportional to your history.
-- **Conversation text is stored as is** (including any pasted keys or passwords). Only tool calls (commands, MCP arguments) have common secret shapes (`sk-`, `ghp_`, `github_pat_`, `xox?-`, `AKIA`, `Bearer`, `password=` ...) masked before storing. Don't share the DB.
+- **Conversation text and tool calls** (commands, MCP arguments) both have common secret shapes (`sk-`, `ghp_`, `github_pat_`, `xox?-`, `AKIA`, `Bearer`, `password=`, `GITHUB_TOKEN=` ...) masked before storing. This is pattern matching, so it can miss things. Text indexed by an older version is not re-masked (delete the DB and `--build` to redo it). Don't share the DB.
 - Deleting a log does not remove its utterances from the index. Use `--prune` (or delete the DB and `--build`).
 - Files added with `--extra` stay indexed until the file is deleted; to drop them, delete the DB and `--build` again.
 - Links (symlinks, junctions) are not followed outside the given folder.
